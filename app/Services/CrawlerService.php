@@ -12,24 +12,18 @@ use Symfony\Component\DomCrawler\Crawler;
 
 class CrawlerService
 {
-    private int $found    = 0;
-    private int $created  = 0;
-    private int $updated  = 0;
-    private int $archived = 0;
-    private int $errors   = 0;
-    private array $errorDetails = [];
+    private CrawlStats $stats;
 
     public function run(CrawlerSource $source, ?int $startedBy, string $trigger): CrawlerLog
     {
-        $this->reset();
+        $this->stats = new CrawlStats();
 
         $log = $this->startLog($source, $startedBy, $trigger);
 
         try {
             $this->crawl($source);
         } catch (\Exception $e) {
-            $this->errors++;
-            $this->errorDetails[] = 'Критическая ошибка: ' . $e->getMessage();
+            $this->stats->addError('Критическая ошибка: ' . $e->getMessage());
             Log::error("CrawlerService [{$source->name}]: " . $e->getMessage());
             $source->update(['status' => 'error']);
         }
@@ -41,7 +35,7 @@ class CrawlerService
 
     public function runApi(CrawlerSource $source, ?int $startedBy, string $trigger): CrawlerLog
     {
-        $this->reset();
+        $this->stats = new CrawlStats();
 
         $log = $this->startLog($source, $startedBy, $trigger);
 
@@ -79,7 +73,7 @@ class CrawlerService
                         continue;
                     }
 
-                    $this->found++;
+                    $this->stats->found++;
 
                     $existing = ExternalOrder::where('source_url', $url)->first();
 
@@ -97,13 +91,13 @@ class CrawlerService
 
                     if ($existing) {
                         $existing->update($payload);
-                        $this->updated++;
+                        $this->stats->updated++;
                     } else {
                         ExternalOrder::create(array_merge($payload, [
                             'source_url'    => $url,
                             'discovered_at' => now(),
                         ]));
-                        $this->created++;
+                        $this->stats->created++;
 
                         app(NotificationService::class)->notifyMatchingSavedSearchesExternal(
                             $title,
@@ -111,13 +105,11 @@ class CrawlerService
                         );
                     }
                 } catch (\Exception $e) {
-                    $this->errors++;
-                    $this->errorDetails[] = $e->getMessage();
+                    $this->stats->addError($e->getMessage());
                 }
             }
         } catch (\Exception $e) {
-            $this->errors++;
-            $this->errorDetails[] = $e->getMessage();
+            $this->stats->addError($e->getMessage());
             $source->update(['status' => 'error']);
         }
 
@@ -143,15 +135,7 @@ class CrawlerService
 
     private function finishLog(CrawlerLog $log, CrawlerSource $source): void
     {
-        $log->update([
-            'found'         => $this->found,
-            'created'       => $this->created,
-            'updated'       => $this->updated,
-            'archived'      => $this->archived,
-            'errors'        => $this->errors,
-            'error_details' => implode("\n", $this->errorDetails),
-            'finished_at'   => now(),
-        ]);
+        $log->update($this->stats->toLogAttributes() + ['finished_at' => now()]);
 
         $source->update(['last_run_at' => now()]);
     }
@@ -185,19 +169,17 @@ class CrawlerService
                         if (!$data || empty($data['title']) || empty($data['source_url'])) {
                             return;
                         }
-                        $this->found++;
+                        $this->stats->found++;
                         $this->saveOrder($source, $data);
                     } catch (\Exception $e) {
-                        $this->errors++;
-                        $this->errorDetails[] = 'Ошибка извлечения: ' . $e->getMessage();
+                        $this->stats->addError('Ошибка извлечения: ' . $e->getMessage());
                     }
                 });
 
                 usleep(500000);
 
             } catch (\Exception $e) {
-                $this->errors++;
-                $this->errorDetails[] = "Ошибка страницы {$pageUrl}: " . $e->getMessage();
+                $this->stats->addError("Ошибка страницы {$pageUrl}: " . $e->getMessage());
             }
         }
 
@@ -302,7 +284,7 @@ class CrawlerService
                 'status'          => 'active',
                 'last_updated_at' => now(),
             ]);
-            $this->updated++;
+            $this->stats->updated++;
         } else {
             ExternalOrder::create([
                 'crawler_source_id' => $source->id,
@@ -315,7 +297,7 @@ class CrawlerService
                 'discovered_at'     => now(),
                 'last_updated_at'   => now(),
             ]);
-            $this->created++;
+            $this->stats->created++;
 
             app(NotificationService::class)
                 ->notifyMatchingSavedSearchesExternal(
@@ -334,13 +316,6 @@ class CrawlerService
             ->where('last_updated_at', '<', $threshold)
             ->update(['status' => 'archived']);
 
-        $this->archived += $count;
-    }
-
-    private function reset(): void
-    {
-        $this->found = $this->created = $this->updated
-                     = $this->archived = $this->errors = 0;
-        $this->errorDetails = [];
+        $this->stats->archived += $count;
     }
 }
