@@ -23,17 +23,7 @@ class CrawlerService
     {
         $this->reset();
 
-        $log = CrawlerLog::create([
-            'crawler_source_id' => $source->id,
-            'started_by'        => $startedBy,
-            'trigger'           => $trigger,
-            'started_at'        => now(),
-            'found'             => 0,
-            'created'           => 0,
-            'updated'           => 0,
-            'archived'          => 0,
-            'errors'            => 0,
-        ]);
+        $log = $this->startLog($source, $startedBy, $trigger);
 
         try {
             $this->crawl($source);
@@ -44,17 +34,7 @@ class CrawlerService
             $source->update(['status' => 'error']);
         }
 
-        $log->update([
-            'found'         => $this->found,
-            'created'       => $this->created,
-            'updated'       => $this->updated,
-            'archived'      => $this->archived,
-            'errors'        => $this->errors,
-            'error_details' => implode("\n", $this->errorDetails),
-            'finished_at'   => now(),
-        ]);
-
-        $source->update(['last_run_at' => now()]);
+        $this->finishLog($log, $source);
 
         return $log;
     }
@@ -63,17 +43,7 @@ class CrawlerService
     {
         $this->reset();
 
-        $log = CrawlerLog::create([
-            'crawler_source_id' => $source->id,
-            'started_by'        => $startedBy,
-            'trigger'           => $trigger,
-            'started_at'        => now(),
-            'found'             => 0,
-            'created'           => 0,
-            'updated'           => 0,
-            'archived'          => 0,
-            'errors'            => 0,
-        ]);
+        $log = $this->startLog($source, $startedBy, $trigger);
 
         try {
             $extractRules = is_array($source->extract_rules)
@@ -151,6 +121,28 @@ class CrawlerService
             $source->update(['status' => 'error']);
         }
 
+        $this->finishLog($log, $source);
+
+        return $log;
+    }
+
+    private function startLog(CrawlerSource $source, ?int $startedBy, string $trigger): CrawlerLog
+    {
+        return CrawlerLog::create([
+            'crawler_source_id' => $source->id,
+            'started_by'        => $startedBy,
+            'trigger'           => $trigger,
+            'started_at'        => now(),
+            'found'             => 0,
+            'created'           => 0,
+            'updated'           => 0,
+            'archived'          => 0,
+            'errors'            => 0,
+        ]);
+    }
+
+    private function finishLog(CrawlerLog $log, CrawlerSource $source): void
+    {
         $log->update([
             'found'         => $this->found,
             'created'       => $this->created,
@@ -162,8 +154,6 @@ class CrawlerService
         ]);
 
         $source->update(['last_run_at' => now()]);
-
-        return $log;
     }
 
     private function crawl(CrawlerSource $source): void
