@@ -5,23 +5,36 @@ namespace App\Services;
 use App\Models\CrawlerSource;
 use App\Models\CrawlerLog;
 use App\Models\ExternalOrder;
-use App\Services\NotificationService;
+use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\DomCrawler\Crawler;
 
+
 class CrawlerService
 {
+    private const API_USER_AGENT  = 'Mozilla/5.0 FreelanceMarketBot/1.0';
+    private const PAGE_USER_AGENT = 'Mozilla/5.0 (compatible; FreelanceMarketBot/1.0)';
+
+    private const API_TIMEOUT_SECONDS  = 20;
+    private const PAGE_TIMEOUT_SECONDS = 15;
+    private const PAGE_DELAY_MICROSECONDS = 500000;
+    private const ARCHIVE_AFTER_HOURS = 48;
+
+    private const STATUS_NEW      = 'new';
+    private const STATUS_ACTIVE   = 'active';
+    private const STATUS_ARCHIVED = 'archived';
+
     private CrawlStats $stats;
 
     public function run(CrawlerSource $source, ?int $startedBy, string $trigger): CrawlerLog
     {
-        $this->stats = new CrawlStats();
+        $this->stats = new CrawlStats(); // сбросить статистику для этого запуска
 
         $log = $this->startLog($source, $startedBy, $trigger);
 
         try {
-            $this->crawl($source);
+            $this->crawl($source);  // запуск процесса краулинга и импорта данных
         } catch (\Exception $e) {
             $this->stats->addError('Критическая ошибка: ' . $e->getMessage());
             Log::error("CrawlerService [{$source->name}]: " . $e->getMessage());
@@ -40,76 +53,17 @@ class CrawlerService
         $log = $this->startLog($source, $startedBy, $trigger);
 
         try {
-            $extractRules = is_array($source->extract_rules)
-                ? $source->extract_rules
-                : (json_decode($source->extract_rules, true) ?? []);
+            $extractRules = $this->decodeRules($source->extract_rules);
 
-            $response = Http::withHeaders([
-                'User-Agent' => 'Mozilla/5.0 FreelanceMarketBot/1.0',
-                'Accept'     => 'application/json',
-            ])->withoutVerifying()->timeout(20)->get($source->base_url);
-
-            if (!$response->successful()) {
-                throw new \Exception("HTTP {$response->status()}");
-            }
-
-            $data  = $response->json();
-            $items = $extractRules['data_key'] ? data_get($data, $extractRules['data_key']) : $data;
-
-            if (!is_array($items)) {
-                throw new \Exception("Response is not an array");
-            }
-
-            if ($extractRules['skip_first'] ?? false) {
-                $items = array_slice($items, 1);
-            }
-
-            foreach ($items as $item) {
+            foreach ($this->fetchApiItems($source, $extractRules) as $item) {
                 try {
-                    $title = data_get($item, $extractRules['title_key'] ?? 'title');
-                    $url   = data_get($item, $extractRules['url_key'] ?? 'url');
-
-                    if (empty($title) || empty($url)) {
-                        continue;
-                    }
-
-                    $this->stats->found++;
-
-                    $existing = ExternalOrder::where('source_url', $url)->first();
-
-                    $payload = [
-                        'crawler_source_id' => $source->id,
-                        'title'             => $title,
-                        'description'       => strip_tags(data_get($item, $extractRules['description_key'] ?? 'description') ?? ''),
-                        'budget'            => null,
-                        'skills'            => array_values(array_filter(
-                            (array) data_get($item, $extractRules['skills_key'] ?? 'tags', [])
-                        )),
-                        'status'            => 'active',
-                        'last_updated_at'   => now(),
-                    ];
-
-                    if ($existing) {
-                        $existing->update($payload);
-                        $this->stats->updated++;
-                    } else {
-                        ExternalOrder::create(array_merge($payload, [
-                            'source_url'    => $url,
-                            'discovered_at' => now(),
-                        ]));
-                        $this->stats->created++;
-
-                        app(NotificationService::class)->notifyMatchingSavedSearchesExternal(
-                            $title,
-                            $payload['skills']
-                        );
-                    }
+                    $this->importApiItem($source, $item, $extractRules);
                 } catch (\Exception $e) {
                     $this->stats->addError($e->getMessage());
                 }
             }
         } catch (\Exception $e) {
-            $this->stats->addError($e->getMessage());
+            $this->stats->addError($e->getMessage());  // ошибку в журнал
             $source->update(['status' => 'error']);
         }
 
@@ -120,7 +74,7 @@ class CrawlerService
 
     private function startLog(CrawlerSource $source, ?int $startedBy, string $trigger): CrawlerLog
     {
-        return CrawlerLog::create([
+        return CrawlerLog::create([  // создать запись в журнале для этого запуска
             'crawler_source_id' => $source->id,
             'started_by'        => $startedBy,
             'trigger'           => $trigger,
@@ -140,15 +94,75 @@ class CrawlerService
         $source->update(['last_run_at' => now()]);
     }
 
+    private function decodeRules($rules): array
+    {
+        return is_array($rules)
+            ? $rules
+            : (json_decode($rules, true) ?? []);
+    }
+
+    private function httpClient(string $userAgent, string $accept, int $timeout): PendingRequest
+    {
+        return Http::withHeaders([  // установить заголовки User-Agent и Accept
+            'User-Agent' => $userAgent,
+            'Accept'     => $accept,
+        ])
+        ->withoutVerifying()  // отключить проверку SSL-сертификатов
+        ->timeout($timeout);
+    }
+
+    private function fetchApiItems(CrawlerSource $source, array $extractRules): array
+    {
+        $response = $this->httpClient(
+            self::API_USER_AGENT,
+            'application/json',
+            self::API_TIMEOUT_SECONDS
+        )->get($source->base_url);
+
+        if (!$response->successful()) {  // если ответ не успешный, выбросить исключение
+            throw new \Exception("HTTP {$response->status()}");
+        }
+
+        $data  = $response->json();
+        $items = $extractRules['data_key'] ? data_get($data, $extractRules['data_key']) : $data;
+
+        if (!is_array($items)) {
+            throw new \Exception("Response is not an array");
+        }
+
+        if ($extractRules['skip_first'] ?? false) {
+            $items = array_slice($items, 1);
+        }
+
+        return $items;
+    }
+
+    private function importApiItem(CrawlerSource $source, $item, array $extractRules): void
+    {
+        $title = data_get($item, $extractRules['title_key'] ?? 'title');
+        $url   = data_get($item, $extractRules['url_key'] ?? 'url');
+
+        if (empty($title) || empty($url)) {
+            return;
+        }
+
+        $this->stats->found++;  // увеличить счетчик найденных заказов
+
+        $this->saveOrder($source, [
+            'title'       => $title,
+            'description' => strip_tags(data_get($item, $extractRules['description_key'] ?? 'description') ?? ''),
+            'source_url'  => $url,
+            'budget'      => null,
+            'skills'      => array_values(array_filter(
+                (array) data_get($item, $extractRules['skills_key'] ?? 'tags', [])
+            )),
+        ], self::STATUS_ACTIVE);
+    }
+
     private function crawl(CrawlerSource $source): void
     {
-        $crawlRules = is_array($source->crawl_rules)
-            ? $source->crawl_rules
-            : (json_decode($source->crawl_rules, true) ?? []);
-
-        $extractRules = is_array($source->extract_rules)
-            ? $source->extract_rules
-            : (json_decode($source->extract_rules, true) ?? []);
+        $crawlRules   = $this->decodeRules($source->crawl_rules);
+        $extractRules = $this->decodeRules($source->extract_rules);
 
         $pages = $this->getPages($source->base_url, $crawlRules);
 
@@ -159,24 +173,24 @@ class CrawlerService
                     continue;
                 }
 
-                $dom      = new Crawler($html);
+                $dom      = new Crawler($html);   // создать объект Crawler для парсинга HTML
                 $selector = $crawlRules['item_selector'] ?? 'article';
                 $items    = $dom->filter($selector);
 
-                $items->each(function (Crawler $item) use ($source, $extractRules, $pageUrl) {
+                $items->each(function (Crawler $item) use ($source, $extractRules) {
                     try {
                         $data = $this->extractData($item, $extractRules, $source->base_url);
-                        if (!$data || empty($data['title']) || empty($data['source_url'])) {
+                        if (empty($data['title']) || empty($data['source_url'])) {
                             return;
                         }
                         $this->stats->found++;
-                        $this->saveOrder($source, $data);
+                        $this->saveOrder($source, $data, self::STATUS_NEW);
                     } catch (\Exception $e) {
                         $this->stats->addError('Ошибка извлечения: ' . $e->getMessage());
                     }
                 });
 
-                usleep(500000);
+                usleep(self::PAGE_DELAY_MICROSECONDS);
 
             } catch (\Exception $e) {
                 $this->stats->addError("Ошибка страницы {$pageUrl}: " . $e->getMessage());
@@ -201,7 +215,7 @@ class CrawlerService
         }
 
         for ($i = 2; $i <= $maxPages; $i++) {
-            $pages[] = str_replace('{page}', $i, $pattern);
+            $pages[] = str_replace('{page}', (string) $i, $pattern);
         }
 
         return $pages;
@@ -210,13 +224,11 @@ class CrawlerService
     private function fetchPage(string $url): ?string
     {
         try {
-            $response = Http::withHeaders([
-                'User-Agent' => 'Mozilla/5.0 (compatible; FreelanceMarketBot/1.0)',
-                'Accept'     => 'text/html,application/xhtml+xml',
-            ])
-            ->withoutVerifying()  // skip ssl cert check
-            ->timeout(15)
-            ->get($url);
+            $response = $this->httpClient(
+                self::PAGE_USER_AGENT,
+                'text/html,application/xhtml+xml',
+                self::PAGE_TIMEOUT_SECONDS
+            )->get($url);
 
             if ($response->successful()) {
                 return $response->body();
@@ -228,7 +240,7 @@ class CrawlerService
         return null;
     }
 
-    private function extractData(Crawler $item, array $rules, string $baseUrl): ?array
+    private function extractData(Crawler $item, array $rules, string $baseUrl): array
     {
         $get = function (string $selector, string $attr = 'text') use ($item): ?string {
             try {
@@ -271,50 +283,52 @@ class CrawlerService
         ));
     }
 
-    private function saveOrder(CrawlerSource $source, array $data): void
+    private function saveOrder(CrawlerSource $source, array $data, string $statusForNew): void
     {
         $existing = ExternalOrder::where('source_url', $data['source_url'])->first();
 
         if ($existing) {
             $existing->update([
-                'title'           => $data['title'],
-                'description'     => $data['description'],
-                'budget'          => $data['budget'],
-                'skills'          => $data['skills'],
-                'status'          => 'active',
-                'last_updated_at' => now(),
-            ]);
-            $this->stats->updated++;
-        } else {
-            ExternalOrder::create([
                 'crawler_source_id' => $source->id,
                 'title'             => $data['title'],
                 'description'       => $data['description'],
                 'budget'            => $data['budget'],
                 'skills'            => $data['skills'],
-                'source_url'        => $data['source_url'],
-                'status'            => 'new',
-                'discovered_at'     => now(),
+                'status'            => self::STATUS_ACTIVE,
                 'last_updated_at'   => now(),
             ]);
-            $this->stats->created++;
-
-            app(NotificationService::class)
-                ->notifyMatchingSavedSearchesExternal(
-                    $data['title'],
-                    $data['skills'] ?? []
-                );
+            $this->stats->updated++;
+            return;
         }
+
+        ExternalOrder::create([
+            'crawler_source_id' => $source->id,
+            'title'             => $data['title'],
+            'description'       => $data['description'],
+            'budget'            => $data['budget'],
+            'skills'            => $data['skills'],
+            'source_url'        => $data['source_url'],
+            'status'            => $statusForNew,
+            'discovered_at'     => now(),
+            'last_updated_at'   => now(),
+        ]);
+        $this->stats->created++;
+
+        app(NotificationService::class)
+            ->notifyMatchingSavedSearchesExternal(
+                $data['title'],
+                $data['skills'] ?? []
+            );
     }
 
     private function archiveMissing(CrawlerSource $source): void
     {
-        $threshold = now()->subHours(48);
+        $threshold = now()->subHours(self::ARCHIVE_AFTER_HOURS);
 
         $count = ExternalOrder::where('crawler_source_id', $source->id)
-            ->where('status', 'active')
+            ->where('status', self::STATUS_ACTIVE)
             ->where('last_updated_at', '<', $threshold)
-            ->update(['status' => 'archived']);
+            ->update(['status' => self::STATUS_ARCHIVED]);
 
         $this->stats->archived += $count;
     }
