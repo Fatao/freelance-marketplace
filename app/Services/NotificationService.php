@@ -71,23 +71,7 @@ class NotificationService
             ->chunk(100, function ($searches) use ($title, $skills) {
 
                 foreach ($searches as $search) {
-                    $matched = false;
-
-                    if ($search->keywords) {
-                        $matched = str_contains(
-                            strtolower($title),
-                            strtolower($search->keywords)
-                        );
-                    }
-
-                    if (! $matched && $search->skills) {
-                        $matched = count(array_intersect(
-                            array_map('strtolower', $skills),
-                            array_map('strtolower', $search->skills)
-                        )) > 0;
-                    }
-
-                    if ($matched) {
+                    if ($search->matchesExternalOrder($title, $skills)) {
                         $this->send(
                             $search->user_id,
                             'external_order_match',

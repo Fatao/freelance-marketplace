@@ -50,4 +50,25 @@ class SavedSearch extends Model
 
         return true;
     }
+
+    /**
+     * Check if an external order (title + skills) matches this saved search.
+     * Matches by keyword in the title OR by at least one common skill.
+     */
+    public function matchesExternalOrder(string $title, array $skills): bool
+    {
+        if ($this->keywords
+            && str_contains(strtolower($title), strtolower($this->keywords))) {
+            return true;
+        }
+
+        if ($this->skills) {
+            return count(array_intersect(
+                array_map('strtolower', $skills),
+                array_map('strtolower', $this->skills)
+            )) > 0;
+        }
+
+        return false;
+    }
 }
