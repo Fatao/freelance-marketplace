@@ -298,7 +298,7 @@ class CrawlerServiceTest extends TestCase
         $this->assertSame(1, $log->found);
         $this->assertSame(1, $log->created);
         $order = ExternalOrder::first();
-        $this->assertSame('new', $order->status);               // Для API используется статус active
+        $this->assertSame('new', $order->status);               // HTML-путь создаёт со статусом new (API — active)
         $this->assertSame('https://jobs.example.test/list/job/9', $order->source_url);
         $this->assertSame(['php', 'vue'], $order->skills);
     }
